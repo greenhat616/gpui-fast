@@ -43,12 +43,41 @@ pub fn wgpu_context() -> Option<WgpuContext> {
     GPU_CONTEXT.with_borrow(|noted| noted.as_ref()?.borrow().clone())
 }
 
+/// Lets go of this thread's GPU device once the platform has dropped the
+/// display connection that drew its windows, as Linux does when it goes
+/// headless.
+///
+/// Two process-wide holders would otherwise keep the device, and with it the
+/// driver, alive with no window to draw: the slot noted for [`wgpu_context`]
+/// and the dynamic texture backend. [`wgpu_context`] returns `None` until the
+/// next window's renderer is created; dynamic textures keep their CPU pixels
+/// and are uploaded to that renderer's device, as after a device loss.
+pub fn release_gpu_context() {
+    GPU_CONTEXT.with_borrow_mut(Option::take);
+    crate::fast::dynamic_textures::release_lost_device();
+}
+
 #[cfg(test)]
 mod tests {
     use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-    use super::{note_gpu_context, wgpu_context};
+    use super::{note_gpu_context, release_gpu_context, wgpu_context};
     use crate::WgpuContext;
+
+    #[test]
+    fn releasing_lets_go_of_the_noted_slot() {
+        let slot = Rc::new(RefCell::new(None));
+        note_gpu_context(&slot);
+        assert_eq!(Rc::strong_count(&slot), 2, "noted");
+
+        release_gpu_context();
+        assert_eq!(Rc::strong_count(&slot), 1, "only the connection's");
+        assert!(wgpu_context().is_none());
+
+        // The next window's renderer notes its connection's slot again.
+        note_gpu_context(&slot);
+        assert_eq!(Rc::strong_count(&slot), 2, "noted again");
+    }
 
     #[test]
     fn returns_the_context_in_the_noted_slot() {
