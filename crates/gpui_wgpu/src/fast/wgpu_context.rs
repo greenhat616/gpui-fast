@@ -43,18 +43,26 @@ pub fn wgpu_context() -> Option<WgpuContext> {
     GPU_CONTEXT.with_borrow(|noted| noted.as_ref()?.borrow().clone())
 }
 
-/// Lets go of this thread's GPU device once the platform has dropped the
-/// display connection that drew its windows, as Linux does when it goes
-/// headless.
+/// Drops this thread's GPU context before the platform closes the display
+/// connection that drew its windows, as Linux does when it goes headless.
 ///
 /// Two process-wide holders would otherwise keep the device, and with it the
 /// driver, alive with no window to draw: the slot noted for [`wgpu_context`]
-/// and the dynamic texture backend. [`wgpu_context`] returns `None` until the
-/// next window's renderer is created; dynamic textures keep their CPU pixels
-/// and are uploaded to that renderer's device, as after a device loss.
+/// and the dynamic texture backend. Call it while the connection is still
+/// open: the context is dropped here, not with the connection, because the
+/// Vulkan instance keeps objects on the Wayland display (Mesa's WSI) and
+/// destroying them after the display is disconnected crashes in
+/// libwayland-client.
+///
+/// [`wgpu_context`] returns `None` until the next window's renderer is
+/// created; dynamic textures keep their CPU pixels and are uploaded to that
+/// renderer's device, as after a device loss.
 pub fn release_gpu_context() {
-    GPU_CONTEXT.with_borrow_mut(Option::take);
     crate::fast::dynamic_textures::release_lost_device();
+    if let Some(slot) = GPU_CONTEXT.with_borrow_mut(Option::take) {
+        let context = slot.borrow_mut().take();
+        drop(context);
+    }
 }
 
 #[cfg(test)]
@@ -73,7 +81,6 @@ mod tests {
         release_gpu_context();
         assert_eq!(Rc::strong_count(&slot), 1, "only the connection's");
         assert!(wgpu_context().is_none());
-
         // The next window's renderer notes its connection's slot again.
         note_gpu_context(&slot);
         assert_eq!(Rc::strong_count(&slot), 2, "noted again");
